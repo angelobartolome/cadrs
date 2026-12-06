@@ -1211,6 +1211,113 @@ fn a_thread_wound_twice_round_a_cylinder_joins_it() {
     );
 }
 
+/// A stud: a cylinder of radius `r` and height `h` at (`x`, `y`) with a trapezoidal thread of
+/// pitch `r / 2` wound `turns` turns round it from `z0`, starting at angle `phase`.
+fn stud(
+    k: &mut NativeKernel,
+    at: (f64, f64),
+    r: f64,
+    turns: f64,
+    z0: f64,
+    h: f64,
+    phase: f64,
+) -> BodyId {
+    use std::f64::consts::TAU;
+    let (per, pitch) = (16usize, r / 2.0);
+    let th = TAU / per as f64;
+    let kk = 4.0 / 3.0 * (th / 4.0).tan();
+    let pt = |a: f64| {
+        Point3::new(
+            at.0 + r * (a + phase).cos(),
+            at.1 + r * (a + phase).sin(),
+            z0 + pitch * a / TAU,
+        )
+    };
+    let tan =
+        |a: f64| nalgebra::Vector3::new(-r * (a + phase).sin(), r * (a + phase).cos(), pitch / TAU);
+    let path = (0..(turns * per as f64) as usize)
+        .map(|i| {
+            let (a0, a1) = (th * i as f64, th * (i + 1) as f64);
+            PathCurve::Bezier3 {
+                poles: vec![pt(a0), pt(a0) + tan(a0) * kk, pt(a1) - tan(a1) * kk, pt(a1)],
+                weights: vec![],
+            }
+        })
+        .collect();
+    // The profile in the plane through the axis and the helix's start.
+    let (c, s) = (phase.cos(), phase.sin());
+    let plane = Plane {
+        origin: Point3::new(at.0, at.1, z0),
+        x_dir: nalgebra::Unit::new_normalize(nalgebra::Vector3::new(c, s, 0.0)),
+        normal: nalgebra::Unit::new_normalize(nalgebra::Vector3::new(s, -c, 0.0)),
+    };
+    let (w, n) = (0.4 * pitch, 0.15 * pitch);
+    let pts = [(r, -w), (1.25 * r, -n), (1.25 * r, n), (r, w)];
+    let outer = Loop {
+        curves: (0..4)
+            .map(|i| Curve2::Line {
+                a: Point2::new(pts[i].0, pts[i].1),
+                b: Point2::new(pts[(i + 1) % 4].0, pts[(i + 1) % 4].1),
+                source: None,
+            })
+            .collect(),
+    };
+    let profile = Profile::new(
+        plane,
+        vec![Region {
+            outer,
+            holes: vec![],
+            source: None,
+        }],
+    );
+    let spec = SweepSpec {
+        body: BodyKind::Solid,
+        path,
+        control: SweepControl::None,
+        corners: Default::default(),
+        faces: vec![],
+    };
+    let thread = k.sweep_with(&profile, &spec).unwrap().bodies[0];
+    let core = extrude(k, circle(at.0, at.1, r), vec![], h);
+    k.boolean(BoolOp::Union, core, &[thread]).unwrap().bodies[0]
+}
+
+#[test]
+fn two_threaded_studs_side_by_side_join() {
+    // A stud (radius 2, 3 turns of thread) and a taller one beside it (5 turns, starting higher,
+    // its thread running on past its cylinder's top), their cylinders overlapping. The first
+    // stud's cylinder face is a strip two to three turns long between its thread's turns; the
+    // second's cuts across it in a chain of edges joined at vertices inside the face, which has
+    // to stay on one turn of the strip or the face is dropped and the union is an open shell.
+    //
+    // The union of the same two studs turned about the first one's axis, moved and scaled is
+    // the same solid: the same volume to the scale's cube, whatever the seam's angle.
+    let mut volume = None;
+    for (turn, scale, shift) in [
+        (0.0, 1.0, (0.0, 0.0)),
+        (1.5, 0.1, (1.3, -4.1)),
+        (3.5, 10.0, (-30.0, 50.0)),
+    ] {
+        let mut k = NativeKernel::new();
+        let (s, d) = (scale, 3.0 * scale);
+        let at = (shift.0 + d * f64::cos(turn), shift.1 + d * f64::sin(turn));
+        let a = stud(&mut k, shift, 2.0 * s, 3.0, 1.5 * s, 8.0 * s, turn);
+        let b = stud(&mut k, at, 2.0 * s, 5.0, 3.3 * s, 8.0 * s, turn + 0.7);
+        let u = k
+            .boolean(BoolOp::Union, a, &[b])
+            .unwrap_or_else(|e| panic!("turn {turn} x{scale}: {e}"))
+            .bodies[0];
+        let issues = k.get(u).unwrap().check_with(CheckLevel::Full);
+        assert!(issues.is_empty(), "turn {turn} x{scale}: {issues:?}");
+        let v = k.mass_properties(u).unwrap().volume / (s * s * s);
+        let first = *volume.get_or_insert(v);
+        assert!(
+            (v - first).abs() < 1e-6 * first,
+            "turn {turn} x{scale}: {v} against {first}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tangent chains
 
